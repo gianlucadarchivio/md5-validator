@@ -1,0 +1,160 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  IMAGE_NAME: md5-api
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  test:
+    name: lint + tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: setup python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: app/requirements-dev.txt
+
+      - name: install deps
+        run: pip install -r app/requirements-dev.txt
+
+      - name: pytest
+        run: pytest app/ -v
+
+  build:
+    name: docker build
+    runs-on: ubuntu-latest
+    needs: test
+    outputs:
+      image_tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: set up buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: compute tag
+        id: meta
+        run: |
+          SHA_SHORT="${GITHUB_SHA::7}"
+          echo "tag=${SHA_SHORT}" >> "$GITHUB_OUTPUT"
+          echo "Tag: ${SHA_SHORT}"
+
+      - name: build (with cache)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          load: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.tag }}
+            ${{ env.IMAGE_NAME }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: save image as artifact
+        run: |
+          docker save ${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.tag }} \
+            | gzip > /tmp/image.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docker-image
+          path: /tmp/image.tar.gz
+          retention-days: 1
+
+  scan:
+    name: trivy scan
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: docker-image
+          path: /tmp
+
+      - name: load image
+        run: docker load < /tmp/image.tar.gz
+
+      - name: trivy
+        uses: aquasecurity/trivy-action@0.24.0
+        with:
+          image-ref: ${{ env.IMAGE_NAME }}:${{ needs.build.outputs.image_tag }}
+          format: table
+          severity: HIGH,CRITICAL
+          # informativo por ahora; en prod lo pondría bloqueante para CRITICAL
+          exit-code: "0"
+          ignore-unfixed: true
+
+  integration:
+    name: compose up + healthcheck
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: docker-image
+          path: /tmp
+
+      - name: load image
+        run: docker load < /tmp/image.tar.gz
+
+      - name: tag as :local
+        run: |
+          docker tag ${{ env.IMAGE_NAME }}:${{ needs.build.outputs.image_tag }} \
+                     ${{ env.IMAGE_NAME }}:local
+
+      - name: validate compose file
+        run: docker compose -f docker-compose.yml config -q
+
+      - name: bring up the stack
+        env:
+          IMAGE_TAG: local
+        run: |
+          docker compose up -d --no-build
+          docker compose ps
+
+      - name: wait for /health
+        run: |
+          for i in {1..30}; do
+            if curl -fsS http://localhost:8080/health; then
+              echo " - up"; exit 0
+            fi
+            sleep 2
+          done
+          echo "health never came up" >&2
+          docker compose logs
+          exit 1
+
+      - name: smoke test /validate-md5
+        run: |
+          PAYLOAD='{"user":"gianluca","id":1}'
+          NORMALIZED=$(python3 -c "import json,sys; print(json.dumps(json.loads(sys.argv[1]), sort_keys=True, separators=(',',':')), end='')" "$PAYLOAD")
+          EXPECTED=$(printf '%s' "$NORMALIZED" | md5sum | awk '{print $1}')
+          echo "expected md5 = $EXPECTED"
+
+          curl -fsS -X POST http://localhost:8080/validate-md5 \
+            -H 'content-type: application/json' \
+            -d "{\"payload\": $PAYLOAD, \"md5\": \"$EXPECTED\"}"
+
+      - name: dump logs (always)
+        if: always()
+        run: docker compose logs --no-color
+
+      - name: shutdown
+        if: always()
+        run: docker compose down -v
