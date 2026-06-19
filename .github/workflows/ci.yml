@@ -73,11 +73,11 @@ jobs:
           path: /tmp/image.tar.gz
           retention-days: 1
 
-scan:
+  scan:
     name: trivy scan
     runs-on: ubuntu-latest
     needs: build
-    continue-on-error: true        # ← NUEVO: que no rompa el pipeline si trivy tiene issues
+    continue-on-error: true
     permissions:
       contents: read
     steps:
@@ -92,7 +92,7 @@ scan:
         run: docker load < /tmp/image.tar.gz
 
       - name: trivy
-        uses: aquasecurity/trivy-action@v0.36.0    # ← CAMBIO: era 0.24.0
+        uses: aquasecurity/trivy-action@0.36.0
         with:
           image-ref: ${{ env.IMAGE_NAME }}:${{ needs.build.outputs.image_tag }}
           format: table
